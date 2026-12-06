@@ -1,0 +1,356 @@
+// Parliament of Kenya — Intern & Attachee Management System
+// CHECK constraints and partial unique indexes that Prisma cannot express live in
+// prisma/migrations/*_constraints/migration.sql (hand-written) and are ALSO validated in zod.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "rhel-openssl-3.0.x"] // local + Vercel / Linux containers
+}
+
+datasource db {
+  provider = "postgresql"
+  url       = env("DATABASE_URL") // pooled connection (Neon pooler / PgBouncer) used by the app
+  directUrl = env("DIRECT_URL") // direct connection used by `prisma migrate`
+}
+
+// ───────────── Enums ─────────────
+enum Role {
+  SYSTEM_ADMIN
+  HR_OFFICER
+  DEPARTMENT_HEAD
+}
+
+enum House {
+  NATIONAL_ASSEMBLY
+  SENATE
+  PARLIAMENTARY_JOINT_SERVICES
+}
+
+enum PlacementType {
+  INTERN
+  ATTACHEE
+}
+
+enum CohortType {
+  INTERN
+  ATTACHEE
+  MIXED
+}
+
+enum CohortStatus {
+  PLANNED
+  ACTIVE
+  CLOSED
+}
+
+enum PlacementStatus {
+  UPCOMING
+  ACTIVE
+  COMPLETED
+  EXTENDED
+  WITHDRAWN
+  TERMINATED
+}
+
+enum Gender {
+  MALE
+  FEMALE
+}
+
+enum EducationLevel {
+  CERTIFICATE
+  DIPLOMA
+  DEGREE
+  MASTERS
+  OTHER
+}
+
+enum DocumentType {
+  NATIONAL_ID
+  CV
+  ACADEMIC_CERTIFICATES
+  INSTITUTION_INTRO_LETTER
+  INSURANCE
+  KRA_PIN
+  GOOD_CONDUCT
+  NDA
+  OFFER_LETTER
+  OTHER
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  SICK
+  OFF_DUTY
+}
+
+enum EvalPeriod {
+  MID_TERM
+  FINAL
+  MONTHLY
+}
+
+enum Recommendation {
+  HIGHLY_RECOMMENDED
+  RECOMMENDED
+  NOT_RECOMMENDED
+}
+
+// ───────────── Staff users (HR, admins, department heads). Trainees never log in. ─────────────
+model User {
+  id                 String    @id @default(cuid())
+  name               String
+  email              String    @unique
+  passwordHash       String
+  role               Role
+  // A department's head(s) = users with role DEPARTMENT_HEAD and this departmentId.
+  // CHECK: role = 'DEPARTMENT_HEAD' requires departmentId (raw SQL migration + zod).
+  departmentId       String?
+  mustChangePassword Boolean   @default(true)
+  active             Boolean   @default(true)
+  // Bumped on password change / admin reset / deactivation; invalidates every issued token.
+  sessionVersion     Int       @default(0)
+  failedLogins       Int       @default(0)
+  lockCount          Int       @default(0) // consecutive lockouts; lengthens the next lock
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  passwordChangedAt  DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  department      Department?          @relation(fields: [departmentId], references: [id])
+  supervised      Placement[]          @relation("PlacementSupervisor")
+  attendanceMarks AttendanceRecord[]
+  evaluations     Evaluation[]
+  notes           TraineeNote[]
+  uploads         TraineeDocument[]
+  auditLogs       AuditLog[]
+
+  @@index([departmentId])
+}
+
+model Department {
+  id          String  @id @default(cuid())
+  name        String
+  code        String  @unique
+  house       House
+  directorate String?
+  active      Boolean @default(true)
+  isSample    Boolean @default(false)
+
+  staff      User[]
+  placements Placement[]
+}
+
+model Cohort {
+  id        String       @id @default(cuid())
+  name      String
+  type      CohortType
+  startDate DateTime     @db.Date
+  endDate   DateTime     @db.Date
+  capacity  Int
+  status    CohortStatus @default(PLANNED)
+  notes     String?
+  createdAt DateTime     @default(now())
+
+  placements Placement[]
+}
+
+// ───────────── The person. One row per human; national ID is unique. ─────────────
+model Trainee {
+  id             String    @id @default(cuid())
+  // personal
+  firstName      String
+  middleName     String?
+  lastName       String
+  nationalIdNo   String    @unique
+  gender         Gender
+  dateOfBirth    DateTime  @db.Date
+  phone          String
+  email          String?
+  county         String
+  subCounty      String?
+  postalAddress  String?
+  personWithDisability Boolean @default(false)
+  disabilityDetails    String?
+  photoPath      String?
+  // next of kin / emergency contact
+  kinName         String
+  kinRelationship String
+  kinPhone        String
+  // academic (latest known)
+  institution    String
+  course         String
+  level          EducationLevel
+  yearOfStudy    Int?
+  admissionNo    String?
+  graduationYear Int?
+  // compliance
+  kraPin            String?
+  insurancePolicyNo String?
+  insuranceExpiry   DateTime? @db.Date
+  ndaSigned         Boolean   @default(false)
+  ndaSignedAt       DateTime? @db.Date
+  // lifecycle
+  archivedAt  DateTime?
+  createdById String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  placements  Placement[]
+  documents   TraineeDocument[]
+  attendance  AttendanceRecord[]
+  evaluations Evaluation[]
+  notes       TraineeNote[]
+
+  @@index([lastName, firstName])
+  @@index([institution])
+  @@index([county])
+  @@index([archivedAt])
+}
+
+// ───────────── One stint at Parliament. A person can have many (attachee 2026, intern 2028). ─────────────
+// Current placement = latest by startDate whose status is not WITHDRAWN/TERMINATED.
+// Transfer: close the current placement and open a new one. Extension: update endDate, status EXTENDED.
+model Placement {
+  id               String          @id @default(cuid())
+  traineeId        String
+  type             PlacementType
+  refNo            String          @unique // PARL/INT/2027/0001, generated per placement
+  departmentId     String
+  cohortId         String?
+  supervisorUserId String?
+  supervisorName   String?
+  startDate        DateTime        @db.Date
+  endDate          DateTime        @db.Date
+  status           PlacementStatus @default(UPCOMING)
+  exitDate         DateTime?       @db.Date
+  exitReason       String?
+  monthlyStipend   Decimal?        @db.Decimal(10, 2) // interns only
+  createdById      String
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+
+  trainee    Trainee            @relation(fields: [traineeId], references: [id])
+  department Department         @relation(fields: [departmentId], references: [id])
+  cohort     Cohort?            @relation(fields: [cohortId], references: [id])
+  supervisor User?              @relation("PlacementSupervisor", fields: [supervisorUserId], references: [id])
+  attendance AttendanceRecord[]
+  evaluations Evaluation[]
+
+  @@index([traineeId])
+  @@index([departmentId, status])
+  @@index([cohortId])
+  @@index([endDate])
+}
+
+model TraineeDocument {
+  id           String       @id @default(cuid())
+  traineeId    String
+  placementId  String?
+  type         DocumentType
+  originalName String
+  storedPath   String
+  mimeType     String // PDF/JPG/PNG/DOCX only, max 10 MB (validated in zod)
+  size         Int
+  uploadedById String
+  createdAt    DateTime     @default(now())
+
+  trainee    Trainee @relation(fields: [traineeId], references: [id])
+  uploadedBy User    @relation(fields: [uploadedById], references: [id])
+
+  @@index([traineeId, type])
+}
+
+model AttendanceRecord {
+  id          String           @id @default(cuid())
+  traineeId   String
+  placementId String
+  date        DateTime         @db.Date
+  status      AttendanceStatus
+  remarks     String?
+  markedById  String
+  createdAt   DateTime         @default(now())
+
+  trainee   Trainee   @relation(fields: [traineeId], references: [id])
+  placement Placement @relation(fields: [placementId], references: [id])
+  markedBy  User      @relation(fields: [markedById], references: [id])
+
+  @@unique([placementId, date])
+  @@index([date])
+}
+
+model Evaluation {
+  id             String         @id @default(cuid())
+  traineeId      String
+  placementId    String
+  evaluatorId    String
+  period         EvalPeriod
+  // First day of the month; REQUIRED when period = MONTHLY, NULL otherwise (CHECK in raw SQL).
+  periodMonth    DateTime?      @db.Date
+  // Each score 1–5 (CHECK in raw SQL + zod)
+  punctuality    Int
+  qualityOfWork  Int
+  initiative     Int
+  teamwork       Int
+  communication  Int
+  conduct        Int
+  comments       String
+  recommendation Recommendation
+  createdAt      DateTime       @default(now())
+
+  trainee   Trainee   @relation(fields: [traineeId], references: [id])
+  placement Placement @relation(fields: [placementId], references: [id])
+  evaluator User      @relation(fields: [evaluatorId], references: [id])
+
+  // Postgres treats NULLs as distinct, so a partial unique index
+  // (placementId, period) WHERE period <> 'MONTHLY' is added in raw SQL for MID_TERM/FINAL.
+  @@unique([placementId, period, periodMonth])
+  @@index([traineeId])
+}
+
+model TraineeNote {
+  id        String   @id @default(cuid())
+  traineeId String
+  authorId  String
+  body      String
+  createdAt DateTime @default(now())
+
+  trainee Trainee @relation(fields: [traineeId], references: [id])
+  author  User    @relation(fields: [authorId], references: [id])
+
+  @@index([traineeId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String // LOGIN, LOGIN_FAILED, CREATE, UPDATE, ARCHIVE, VIEW_NATIONAL_ID, DOC_UPLOAD, DOC_DOWNLOAD, EXPORT, ...
+  entity    String
+  entityId  String?
+  summary   Json?
+  ip        String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([entity, entityId])
+  @@index([userId, createdAt])
+  @@index([createdAt])
+}
+
+// Atomic per-type, per-year counter for reference numbers.
+model RefCounter {
+  type      PlacementType
+  year      Int
+  lastValue Int           @default(0)
+
+  @@id([type, year])
+}
+
+model Setting {
+  key   String @id
+  value Json
+}
